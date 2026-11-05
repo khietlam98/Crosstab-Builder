@@ -5658,87 +5658,148 @@ function normalizeSummaryTitle(title) {
     never drift apart; outputEdited is reset to false here
     because the freshly generated Output is not a "manual edit".
   */
-  function addTable() {
-    const oldEditingTable =
-      editingIndex !== null ? tables[editingIndex] : null;
+  
+  
+function addTable() {
+  // Stop any pending reverse-sync before changing tables.
+  if (outputSyncDebounceTimer) {
+    clearTimeout(outputSyncDebounceTimer);
+    outputSyncDebounceTimer = null;
+  }
 
-    const newTables = collectTablesFromInput();
+  const isEditing =
+    editingIndex !== null ||
+    editingArrayGroupId !== null;
 
-    if (!newTables || newTables.length === 0) {
-      return;
+  const manualOutput = output.value;
+  const preserveManualOutput = outputEdited && !isEditing;
+
+  // Editing an existing table requires regeneration.
+  if (isEditing && outputEdited && manualOutput.trim()) {
+    const confirmed = confirm(
+      "Your Output contains manual edits.\n\n" +
+      "Updating this table will regenerate the Output " +
+      "and may replace those edits.\n\n" +
+      "Continue?"
+    );
+
+    if (!confirmed) return;
+  }
+
+  const oldEditingTable =
+    editingIndex !== null ? tables[editingIndex] : null;
+
+  const newTables = collectTablesFromInput();
+
+  if (!newTables || newTables.length === 0) {
+    return;
+  }
+
+  const previousTableCount = tables.length;
+
+  if (editingArrayGroupId !== null) {
+    const groupId = editingArrayGroupId;
+
+    const groupIndexes = tables
+      .map((table, index) => ({ table, index }))
+      .filter(item =>
+        item.table.questionType === "array" &&
+        item.table.arrayGroupId === groupId
+      )
+      .map(item => item.index);
+
+    const startIndex =
+      groupIndexes.length > 0
+        ? Math.min(...groupIndexes)
+        : editingArrayGroupStartIndex || 0;
+
+    const updatedTables = newTables.map((table, index) => ({
+      ...table,
+      arrayGroupId: groupId,
+      arrayPosition: index
+    }));
+
+    tables = tables.filter(table =>
+      !(
+        table.questionType === "array" &&
+        table.arrayGroupId === groupId
+      )
+    );
+
+    tables.splice(startIndex, 0, ...updatedTables);
+    exitEditMode();
+
+  } else if (editingIndex !== null) {
+    const updatedTable = newTables[0];
+
+    if (
+      oldEditingTable &&
+      oldEditingTable.questionType === "array" &&
+      oldEditingTable.arrayGroupId &&
+      updatedTable.questionType === "array"
+    ) {
+      updatedTable.arrayGroupId = oldEditingTable.arrayGroupId;
+      updatedTable.arrayPosition = oldEditingTable.arrayPosition;
     }
 
-    if (editingArrayGroupId !== null) {
-      const groupId = editingArrayGroupId;
+    tables[editingIndex] = updatedTable;
+    exitEditMode();
 
-      const groupIndexes = tables
-        .map((table, index) => {
-          return { table, index };
-        })
-        .filter(item => {
-          return item.table.questionType === "array" && item.table.arrayGroupId === groupId;
-        })
-        .map(item => item.index);
+  } else {
+    newTables.forEach(table => tables.push(table));
+  }
 
-      const startIndex =
-        groupIndexes.length > 0
-          ? Math.min(...groupIndexes)
-          : editingArrayGroupStartIndex || 0;
+  renderInputList();
+  generateOutput();
 
-      const updatedTables = newTables.map((table, index) => {
-        return {
-          ...table,
-          arrayGroupId: groupId,
-          arrayPosition: index
-        };
-      });
+  if (preserveManualOutput) {
+    // Extract only the blocks created by Add Table.
+    const generatedBlocks = splitOutputIntoRawBlocks(
+      output.value
+    );
 
-      tables = tables.filter(table => {
-        return !(table.questionType === "array" && table.arrayGroupId === groupId);
-      });
+    const newBlocks = generatedBlocks
+      .slice(previousTableCount)
+      .map(block => block.lines.join("\n").trimEnd())
+      .filter(Boolean);
 
-      tables.splice(startIndex, 0, ...updatedTables);
+    const existingText = manualOutput.trimEnd();
 
-      exitEditMode();
-    } else if (editingIndex !== null) {
-      const updatedTable = newTables[0];
+    output.value = [
+      existingText,
+      ...newBlocks
+    ].filter(Boolean).join("\n\n");
 
-      if (
-        oldEditingTable &&
-        oldEditingTable.questionType === "array" &&
-        oldEditingTable.arrayGroupId &&
-        updatedTable.questionType === "array"
-      ) {
-        updatedTable.arrayGroupId = oldEditingTable.arrayGroupId;
-        updatedTable.arrayPosition = oldEditingTable.arrayPosition;
-      }
+    outputEdited = true;
+    renderHighlightBackdrop();
 
-      tables[editingIndex] = updatedTable;
-      exitEditMode();
-    } else {
-      newTables.forEach(table => tables.push(table));
-    }
-
-    renderInputList();
-    generateOutput();
+  } else {
     outputEdited = false;
+  }
+
+  saveSession();
+
+  if (projectTypeSelect.value === "F4") {
+    f4Rows = [];
+    f4ModalDraftRows = [];
+    f4ExcelFileName = "";
+
+    if (f4ExcelInput) {
+      f4ExcelInput.value = "";
+    }
+
+    renderF4FileStatus();
+    renderF4Validation();
+    exitEditMode();
+
+    projectTypeSelect.value = "F4";
+    toggleProjectModeUI();
     saveSession();
 
-    if (projectTypeSelect.value === "F4") {
-      f4Rows = [];
-      f4ModalDraftRows = [];
-      f4ExcelFileName = "";
-      if (f4ExcelInput) f4ExcelInput.value = "";
-      renderF4FileStatus();
-      renderF4Validation();
-      exitEditMode();
-      projectTypeSelect.value = "F4";
-      toggleProjectModeUI();
-      saveSession();
-    } else {
-      clearInputFields();
-    }
+  } else {
+    clearInputFields();
   }
+}
 
   function getFirstArrayTableIndex(table) {
     if (!table.arrayGroupId) return null;
