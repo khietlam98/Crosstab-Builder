@@ -335,6 +335,7 @@
 
   /* F4 Crosstab List state: raw/editable rows are intentionally kept separate from parsed data. */
   let f4Rows = [];
+  let f4BannerRows = [];
   let f4ModalDraftRows = [];
   let f4SpssMetadata = { variables: new Map(), fileName: "" };
   let f4ExcelFileName = "";
@@ -413,20 +414,60 @@
   }
 
   function normalizeF4Row(row, index) {
+
+      console.log("F4 RAW ROW:", row);
+  console.log("F4 BANNER VALUE:", {
+    Banner: row?.Banner,
+    banner: row?.banner,
+    keys: Object.keys(row ?? {})
+  });
+
+    if (String(row?.[0] ?? "").includes("41")) {
+  console.log("F4 RAW Q41:", row);
+}
+
     const raw = {
       question: String(row?.question ?? row?.Question ?? "").trim(),
       label: String(row?.label ?? row?.Label ?? "").trim(),
       logicCode: String(row?.logicCode ?? row?.logic ?? row?.Logic ?? "").trim(),
-      group: String(row?.group ?? row?.Group ?? "").trim()
+      group: String(row?.group ?? row?.Group ?? "").trim(),
+      function: String(row?.function ?? row?.Function ?? "").trim().toLowerCase(),
+      banner: String(row?.banner ?? row?.Banner ?? "").trim().toUpperCase()
     };
     const question = parseF4Question(raw.question);
     if (raw.label && !question.questionLabel) question.questionLabel = raw.label;
     const group = parseF4Group(raw.group);
+
+    const variables = raw.logicCode
+    .split(",")
+    .map(value => value.trim().toUpperCase())
+    .filter(Boolean);
+
+   const isCombined = variables.length === 2;
+
     const warnings = [];
     if (question.warning) warnings.push(question.warning);
     if (!raw.logicCode) warnings.push("Logic Code is missing.");
     if (group.warning) warnings.push(group.warning);
-    return { index, raw, question, logicCode: raw.logicCode.toUpperCase(), group, warnings };
+
+    if (isCombined) {
+    console.log("F4 COMBINED DETECTED:", {
+      label: raw.label,
+      variables
+    });
+  }
+
+  if (raw.banner === "Y") {
+  console.log("F4 BANNER READY:", {
+    question: raw.question,
+    label: raw.label,
+    logicCode: raw.logicCode,
+    rawNetGroup: raw.group,
+    parsedNetGroup: group,
+    banner: true
+  });
+}
+    return {index, raw, question, logicCode: raw.logicCode.toUpperCase(), group, warnings, isCombined, variables, banner: raw.banner === "Y"};
   }
 
   function getF4NormalizedRows(rows = f4Rows) { return rows.map((row, i) => normalizeF4Row(row, i)); }
@@ -436,24 +477,234 @@
     getF4NormalizedRows(rows).forEach(item => {
       const fallback = "ROW_" + item.index;
       const key = (item.question.questionId || fallback) + "||" + (item.logicCode || fallback);
-      if (!groups.has(key)) groups.set(key, { question: item.question, logicCode: item.logicCode, rows: [], firstIndex: item.index });
+      
+      if (!groups.has(key)) {
+        groups.set(key, {
+          question: item.question,
+          logicCode: item.logicCode,
+          rows: [],
+          functions: new Set(),
+          firstIndex: item.index
+        });
+      }
+
+      const currentGroup = groups.get(key);
+
+      if (item.raw.function) {
+        currentGroup.functions.add(item.raw.function);
+      }
+
       groups.get(key).rows.push(item);
     });
+
+    console.log(
+  "F4 GROUP FUNCTIONS:",
+  [...groups.values()].map(g => ({
+    logicCode: g.logicCode,
+    functions: [...g.functions]
+  }))
+);
+
+  const allGroups = [...groups.values()];
+
+allGroups.forEach(group => {
+  if (!group.logicCode.includes(",")) return;
+
+  const result = findF4CombinedComponents(group, allGroups);
+
+  if (!result.warning) {
+  console.log(
+    "F4 COMBINED ROWS TEST:",
+    buildF4CombinedRows(
+      result.components[0],
+      result.components[1]
+    )
+  );
+}
+
+// TEST: Check SPSS Value Label matching
+console.log("F4 RESOLVER TEST:", {
+  exact: resolveF4GroupCodes("COMB_AGE", {
+    label: "18-29",
+    type: "auto"
+  }),
+  range: resolveF4GroupCodes("COMB_AGE", {
+    label: "18-49",
+    type: "auto"
+  }),
+  openRange: resolveF4GroupCodes("COMB_AGE", {
+    label: "50+",
+    type: "auto"
+  })
+});
+
+  if (!result.warning && result.components[1]) {
+  const netGroup = result.components[1].rows[0]?.raw?.group;
+
+  console.log(
+    "F4 COMBINED GROUPS:",
+    parseF4CombinedGroups(netGroup)
+  );
+}
+
+  console.log("F4 COMBINED COMPONENTS:", {
+    combined: group.logicCode,
+    components: result.components.map(component => ({
+      label: component?.rows[0]?.raw?.label,
+      logicCode: component?.logicCode,
+      netGroup: component?.rows[0]?.raw?.group
+    })),
+    warning: result.warning
+  });
+});
+
     return [...groups.values()].sort((a,b) => a.firstIndex - b.firstIndex);
   }
 
-  function f4HeaderKey(value) { return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, ""); }
-  function mapF4ExcelRows(matrix) {
-    if (!matrix.length) return [];
-    const headers = matrix[0].map(f4HeaderKey);
-    const find = aliases => headers.findIndex(h => aliases.includes(h));
-    const qi=find(["question","questions","questiontext","questionnumber","q"]), li=find(["label","questionlabel","tablelabel"]), loi=find(["logic","logiccode","variable","var","spssvariable"]), gi=find(["group","groups","codegroup","answergroup"]);
-    const hasHeader = [qi,li,loi,gi].some(i => i >= 0);
-    const start = hasHeader ? 1 : 0;
-    return matrix.slice(start).map(cols => ({ question:String(cols[qi>=0?qi:0]??"").trim(), label:String(cols[li>=0?li:1]??"").trim(), logicCode:String(cols[loi>=0?loi:2]??"").trim(), group:String(cols[gi>=0?gi:3]??"").trim() })).filter(r => r.question || r.label || r.logicCode || r.group);
+
+function findF4CombinedComponents(combinedGroup, allGroups) {
+  const variables = String(combinedGroup.logicCode || "")
+    .split(",")
+    .map(value => value.trim().toUpperCase())
+    .filter(Boolean);
+
+  const labels = String(
+    combinedGroup.rows[0]?.raw?.label || ""
+  )
+    .split("/")
+    .map(value => value.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (variables.length !== 2 || labels.length !== 2) {
+    return {
+      components: [],
+      warning: "Combined Table requires two variables and two labels."
+    };
   }
 
-  async function handleF4ExcelUpload(event) {
+  const components = variables.map((variable, index) => {
+    const targetLabel = labels[index];
+
+    return allGroups.find(group => {
+      if (group === combinedGroup) return false;
+
+      const groupLabel = String(
+        group.rows[0]?.raw?.label || ""
+      ).trim().toLowerCase();
+
+      return (
+        group.logicCode === variable &&
+        groupLabel === targetLabel
+      );
+    });
+  });
+
+  const missing = components
+    .map((component, index) =>
+      component ? null : labels[index]
+    )
+    .filter(Boolean);
+
+  return {
+    components,
+    warning: missing.length
+      ? "Cannot find component table(s): " + missing.join(", ")
+      : ""
+  };
+}
+
+function parseF4CombinedGroups(rawText) {
+  return String(rawText ?? "")
+    .split(";")
+    .map(text => text.trim())
+    .filter(Boolean)
+    .map(label => {
+      // Explicit code mapping: 1+2 Democrat
+      const explicit = label.match(
+        /^(\d+(?:\s*(?:\+|-)\s*\d+)*)\s+(.+)$/
+      );
+
+      if (explicit) {
+        return {
+          label: explicit[2].trim(),
+          type: "explicit",
+          expression: explicit[1].replace(/\s+/g, ""),
+          raw: label
+        };
+      }
+
+      // Other groups: resolve against SPSS Value Labels later
+      return {
+        label,
+        type: "auto",
+        expression: null,
+        raw: label
+      };
+    });
+}
+
+
+  function f4HeaderKey(value) { return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, ""); }
+  
+  function mapF4ExcelRows(matrix) {
+    if (!matrix.length) return [];
+
+    const headers = matrix[0].map(f4HeaderKey);
+    const find = aliases => headers.findIndex(h => aliases.includes(h));
+
+    const qi = find(["question", "questions", "questiontext", "questionnumber", "q"]);
+    const li = find(["label", "questionlabel", "tablelabel"]);
+    const loi = find(["logic", "logiccode", "variable", "var", "spssvariable"]);
+    const gi = find(["group", "groups", "codegroup", "answergroup"]);
+    const fi = find(["function", "functions"]);
+
+    const hasHeader = [qi, li, loi, gi, fi].some(i => i >= 0);
+    const start = hasHeader ? 1 : 0;
+
+    const bi = headers.findIndex(h =>
+    String(h ?? "").trim().toLowerCase() === "banner"
+    );
+
+    console.log("F4 BANNER COLUMN CHECK:", {
+      bi,
+      headers,
+      start,
+      firstRows: matrix.slice(start, start + 3)
+    });
+
+    console.log(
+  "F4 BANNER Y ROWS:",
+  matrix.slice(start)
+    .filter(cols => String(cols[bi] ?? "").trim().toUpperCase() === "Y")
+    .map(cols => ({
+      question: cols[qi],
+      label: cols[li],
+      banner: cols[bi]
+    }))
+);
+
+    return matrix.slice(start).map(cols => ({
+      question: String(cols[qi >= 0 ? qi : 0] ?? "").trim(),
+      label: String(cols[li >= 0 ? li : 1] ?? "").trim(),
+      logicCode: String(cols[loi >= 0 ? loi : 2] ?? "").trim(),
+      group: String(cols[gi >= 0 ? gi : 3] ?? "").trim(),
+
+      // Read Function column if it exists
+      function: fi >= 0
+        ? String(cols[fi] ?? "").trim()
+        : "",
+
+      // Read Banner column if it exists
+      banner: bi >= 0
+        ? String(cols[bi] ?? "").trim().toUpperCase()
+        : ""
+
+    })).filter(r =>
+      r.question || r.label || r.logicCode || r.group || r.function
+    );
+    }
+
+async function handleF4ExcelUpload(event) {
     const file = event.target.files?.[0]; if (!file) return;
     try {
       const data = await file.arrayBuffer();
@@ -461,6 +712,29 @@
       const sheet = workbook.Sheets[workbook.SheetNames[0]];
       const matrix = XLSX.utils.sheet_to_json(sheet, { header:1, defval:"", raw:false });
       f4Rows = mapF4ExcelRows(matrix); f4ExcelFileName = file.name;
+      f4BannerRows = f4Rows.map(row => ({ ...row }));
+
+      console.log("F4 BANNER COLUMNS RESULT:");
+      const bannerColumnsTest = collectF4BannerColumns();
+
+console.log("F4 BANNER COUNT:", bannerColumnsTest.length);
+console.log("F4 BANNER DATA:", bannerColumnsTest);
+
+console.log(
+  "F4 BANNER SYNTAX OUTPUT:\n" + buildF4BannerSyntax()
+);
+
+console.log(
+  "F4 BANNER HEADER ROWS:",
+  JSON.stringify(buildF4BannerHeaderRows(), null, 2)
+);
+
+      console.log("F4 AFTER EXCEL UPLOAD:", {
+  count: f4Rows.length,
+  bannerRows: f4Rows.filter(
+    row => String(row.banner ?? "").trim().toUpperCase() === "Y"
+  )
+});
       renderF4FileStatus(); renderF4Validation();
     } catch (err) { console.error(err); alert("Could not read the F4 Excel file."); }
   }
@@ -487,6 +761,35 @@
     const parsed = await readSav(buffer);
     const sheet = parsed?.sheets?.[0];
 
+
+    console.log("F4 ROW TYPE:", Array.isArray(sheet.rows[0]) ? "Array" : typeof sheet.rows[0]);
+
+    console.log("F4 FIRST ROW:", sheet.rows[0]);
+
+    console.log("F4 FIRST VARIABLE:", sheet.variables[0]);
+
+    console.log("F4 Q1 VARIABLE:", sheet.variables.find(
+      v => String(v.name).toUpperCase() === "Q1"
+    ));
+
+    console.log("F4 DEBUG - parsed keys:", Object.keys(parsed || {}));
+    console.log("F4 DEBUG - sheet keys:", Object.keys(sheet || {}));
+
+    console.log("F4 DEBUG - data structure:", {
+      rows: {
+        type: typeof sheet?.rows,
+        isArray: Array.isArray(sheet?.rows),
+        length: sheet?.rows?.length,
+        sample: sheet?.rows?.[0]
+      },
+      data: {
+        type: typeof sheet?.data,
+        isArray: Array.isArray(sheet?.data),
+        length: sheet?.data?.length,
+        sample: sheet?.data?.[0]
+      }
+    });
+
     if (!sheet || !Array.isArray(sheet.variables)) {
       throw new Error("SPSS parser returned no variable dictionary.");
     }
@@ -504,10 +807,25 @@
         valueLabels.set(String(rawValue), String(item?.label || ""));
       });
 
+      const uniqueValues = new Set();
+
+      (sheet.rows || []).forEach(row => {
+      const value = row[index];
+
+      if (value === null || value === undefined) return;
+
+      if (typeof value === "number" && Number.isNaN(value)) return;
+
+      if (typeof value === "string" && value.trim() === "") return;
+
+      uniqueValues.add(String(value));
+    });
+
       const entry = {
         name: rawName,
         label: String(variable?.label || ""),
         valueLabels,
+        uniqueValues,
         recordIndex: index + 1,
         varType: variable?.type || "",
         source: "datareader-spss"
@@ -572,13 +890,23 @@
     // Group-format/value validation belongs to SPSS Validation; Question parsing does not.
     if (item.group.warning) {
       warnings.push(item.group.warning);
-    } else if (variable && item.group.values.length && variable.valueLabels.size) {
-      item.group.values.forEach(v => {
-        if (!variable.valueLabels.has(String(v))) {
-          warnings.push("Group value " + v + " was not found in " + item.logicCode + ".");
+      } else if (variable && item.group.values.length) {
+        const knownValues = new Set(
+          getSortedF4ValueLabels(variable).map(([value]) => String(value))
+        );
+
+        // Validate only when category evidence is available.
+        if (knownValues.size > 0) {
+          item.group.values.forEach(v => {
+            if (!knownValues.has(String(v))) {
+              warnings.push(
+                "Group value " + v +
+                " was not found in " + item.logicCode + "."
+              );
+            }
+          });
         }
-      });
-    }
+      }
 
     return { variable, warnings };
   }
@@ -737,16 +1065,629 @@ function initF4GeneratorSortable() {
     return f4SpssMetadata.variables.get(String(table.f4Data?.logicCode || table.questionCode || "").toUpperCase()) || null;
   }
 
-  function getSortedF4ValueLabels(variable) {
-    if (!variable?.valueLabels) return [];
-    return [...variable.valueLabels.entries()].sort((a, b) => {
-      const an = Number(a[0]), bn = Number(b[0]);
-      if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
-      return String(a[0]).localeCompare(String(b[0]));
-    });
+  
+function getSortedF4ValueLabels(variable) {
+  if (!variable) return [];
+
+  const combined = new Map();
+
+  // 1. Keep all existing SPSS Value Labels.
+  for (const [value, label] of variable.valueLabels || []) {
+    combined.set(String(value), String(label));
   }
 
-  function buildF4OriginalSyntaxRows(table) {
+  // 2. Add observed values that have no Value Label.
+  for (const value of variable.uniqueValues || []) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === "number" && Number.isNaN(value)) continue;
+
+    const key = String(value);
+
+    if (!combined.has(key)) {
+      combined.set(key, key);
+    }
+  }
+
+  // 3. Sort numeric values ascending.
+  return [...combined.entries()].sort((a, b) => {
+    const an = Number(a[0]);
+    const bn = Number(b[0]);
+
+    if (
+      a[0].trim() !== "" &&
+      b[0].trim() !== "" &&
+      Number.isFinite(an) &&
+      Number.isFinite(bn)
+    ) {
+      return an - bn;
+    }
+
+    return String(a[0]).localeCompare(String(b[0]));
+  });
+}
+
+
+function parseF4NumericRange(label) {
+  const text = String(label || "")
+    .trim()
+    .toLowerCase()
+    .replace(/,/g, "")
+    .replace(/\$/g, "")
+    .replace(/\s+/g, " ");
+
+  // 18-29, 25000-49999, 25k-49k
+  const range = text.match(/^(\d+(?:\.\d+)?)(k)?\s*-\s*(\d+(?:\.\d+)?)(k)?$/);
+
+  if (range) {
+    const min = Number(range[1]) * (range[2] ? 1000 : 1);
+    const max = Number(range[3]) * (range[4] ? 1000 : 1);
+    return min <= max ? { min, max } : null;
+  }
+
+  // 50+, 65 or over, 100k and over
+  const open = text.match(/^(\d+(?:\.\d+)?)(k)?\s*(?:\+|or over|and over)$/);
+
+  if (open) {
+    return {
+      min: Number(open[1]) * (open[2] ? 1000 : 1),
+      max: Infinity
+    };
+  }
+
+  return null;
+}
+
+function buildF4BannerSettings(columnCount) {
+  // columnCount bao gồm cả 2 cột TN
+  const dataCount = Math.max(0, columnCount - 2);
+
+  // Theo cấu trúc của Banner mẫu WinCross
+  const sw = Array.from(
+    { length: dataCount + 1 },
+    () => "1,8"
+  ).join(",");
+
+  const hp = Array(
+    dataCount + 1
+  ).fill("1").join(",");
+
+  // SL: A, A1, B1, C1, ...
+  const sl = ["A"];
+
+  for (let i = 0; i < dataCount; i++) {
+    const letter = String.fromCharCode(65 + (i % 26));
+    const suffix = Math.floor(i / 26) + 1;
+    sl.push(`${letter}${suffix}`);
+  }
+
+  // WT: giữ vị trí WT như bản mẫu
+  const wt = [
+    "0",
+    "0",
+    "",
+    "WT",
+    ...Array(Math.max(0, columnCount - 4)).fill("")
+  ].join(",");
+
+  return [
+    " ID:218",
+    ` SW:${sw}`,
+    ` HP:${hp}`,
+    " CP:0,-1",
+    ` SL:${sl.join(",")}`,
+    " ST:",
+    ` WT:${wt}`,
+    " OP:1,HD,W200",
+    " BT:",
+    " BF:",
+    " XL:",
+    ` PT:${columnCount},1`
+  ].join("\n");
+}
+
+function resolveF4NumericRangeCodes(entries, targetLabel) {
+  const target = parseF4NumericRange(targetLabel);
+  if (!target) return null;
+
+  const ranges = entries.map(([code, label]) => ({
+    code: String(code),
+    range: parseF4NumericRange(label)
+  }));
+
+  // Do not infer if any SPSS category is unparseable.
+  if (ranges.some(item => !item.range)) return null;
+
+  const selected = ranges
+    .filter(item =>
+      item.range.min >= target.min &&
+      item.range.max <= target.max
+    )
+    .sort((a, b) => a.range.min - b.range.min);
+
+  if (!selected.length) return null;
+
+  // Check exact start and end.
+  if (
+    selected[0].range.min !== target.min ||
+    selected[selected.length - 1].range.max !== target.max
+  ) {
+    return null;
+  }
+
+  // Check continuous integer intervals, without gaps or overlaps.
+  for (let i = 1; i < selected.length; i++) {
+    if (selected[i].range.min !== selected[i - 1].range.max + 1) {
+      return null;
+    }
+  }
+
+  const codes = selected.map(item => Number(item.code));
+
+  if (codes.some(code => !Number.isInteger(code))) return null;
+
+  // Only compress to a range when codes are consecutive.
+  const consecutive = codes.every(
+    (code, index) => index === 0 || code === codes[index - 1] + 1
+  );
+
+  return consecutive && codes.length > 1
+    ? `${codes[0]}-${codes[codes.length - 1]}`
+    : codes.join("+");
+}
+
+
+
+function resolveF4GroupCodes(variableName, groupDefinition) {
+  const variable = f4SpssMetadata?.variables?.get(
+    String(variableName).trim().toUpperCase()
+  );
+
+  if (!variable) {
+    return {
+      success: false,
+      warning: `SPSS variable not found: ${variableName}`
+    };
+  }
+
+  const entries = getSortedF4ValueLabels(variable);
+  const label = String(groupDefinition.label || "").trim();
+
+  // 1. Explicit mapping
+  if (groupDefinition.type === "explicit") {
+    return {
+      success: true,
+      label,
+      expression: groupDefinition.expression,
+      method: "explicit"
+    };
+  }
+
+  // 2. Exact SPSS Value Label
+  const exactMatches = entries.filter(
+    ([, valueLabel]) =>
+      String(valueLabel).trim().toLowerCase() ===
+      label.toLowerCase()
+  );
+
+  if (exactMatches.length === 1) {
+    return {
+      success: true,
+      label,
+      expression: String(exactMatches[0][0]),
+      method: "exact-label"
+    };
+  }
+
+  if (exactMatches.length > 1) {
+    return {
+      success: false,
+      label,
+      warning: `Ambiguous Value Label: ${label}`
+    };
+  }
+
+  // 3. Numeric range with exact coverage
+  const rangeExpression = resolveF4NumericRangeCodes(
+    entries,
+    label
+  );
+
+  if (rangeExpression !== null) {
+    return {
+      success: true,
+      label,
+      expression: rangeExpression,
+      method: "numeric-range"
+    };
+  }
+
+  return {
+    success: false,
+    label,
+    warning:
+      `Cannot resolve "${label}" for ${variableName}. ` +
+      `Please define explicit codes in Net group.`
+  };
+}
+
+
+function getF4CombinedComponentGroups(component) {
+  if (!component) {
+    return {
+      success: false,
+      groups: [],
+      warning: "Combined component not found."
+    };
+  }
+
+  const variableName = String(component.logicCode || "")
+    .trim()
+    .toUpperCase();
+
+  const variable = f4SpssMetadata?.variables?.get(variableName);
+
+  if (!variable) {
+    return {
+      success: false,
+      groups: [],
+      warning: `SPSS variable not found: ${variableName}`
+    };
+  }
+
+  const netGroup = String(
+    component.rows?.[0]?.raw?.group || ""
+  ).trim();
+
+  if (!netGroup) {
+    return {
+      success: true,
+      groups: getSortedF4ValueLabels(variable).map(
+        ([code, label]) => ({
+          label: String(label),
+          expression: String(code),
+          method: "spss-label"
+        })
+      ),
+      warning: ""
+    };
+  }
+
+  const definitions = parseF4CombinedGroups(netGroup);
+  const results = definitions.map(definition =>
+    resolveF4GroupCodes(variableName, definition)
+  );
+
+  const failed = results.filter(result => !result.success);
+
+  return {
+    success: failed.length === 0,
+    groups: failed.length === 0 ? results : [],
+    warning: failed.map(result => result.warning).join("; ")
+  };
+}
+
+
+
+function getF4MultipleChoiceVariables(question) {
+  const rawQuestion = String(question || "").trim();
+
+  // Chỉ nhận dạng Question kết thúc bằng dấu _
+  if (!/^\d+_$/.test(rawQuestion)) {
+    return [];
+  }
+
+  const prefix = `Q${rawQuestion}`.toUpperCase();
+
+  const variables = f4SpssMetadata?.variables;
+
+  if (!(variables instanceof Map)) {
+    return [];
+  }
+
+  return [...variables.entries()]
+    .filter(([name]) => {
+      const variableName = String(name).toUpperCase();
+
+      if (!variableName.startsWith(prefix)) {
+        return false;
+      }
+
+      const suffix = variableName.slice(prefix.length);
+
+      // Chỉ nhận Q41_1, Q41_2...
+      return /^\d+$/.test(suffix);
+    })
+    .sort((a, b) => {
+      const numA = Number(
+        String(a[0]).slice(prefix.length)
+      );
+
+      const numB = Number(
+        String(b[0]).slice(prefix.length)
+      );
+
+      return numA - numB;
+    })
+    .map(([name, variable]) => ({
+      name,
+      label: String(variable.label || name).trim(),
+      valueLabels: getSortedF4ValueLabels(variable)
+    }));
+}
+
+
+function buildF4MultipleChoiceRows(question) {
+  const variables = getF4MultipleChoiceVariables(question);
+
+  if (!variables.length) {
+    return {
+      success: false,
+      rows: [],
+      warning: `No SPSS variables found for ${question}`
+    };
+  }
+
+  const rows = variables.map(variable => {
+    const cleanLabel = variable.label
+      .replace(
+        new RegExp(
+          "^" + variable.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*[.:-]?\\s*",
+          "i"
+        ),
+        ""
+      )
+      .trim();
+
+      return {
+    label: cleanLabel || variable.name,
+    variableName: variable.name,
+    selectedCode: resolveF4MCSelectedCode(
+      variable.valueLabels
+    ),
+    valueLabels: variable.valueLabels
+  };
+  });
+
+  return {
+    success: true,
+    rows,
+    warning: ""
+  };
+}
+
+function resolveF4MCSelectedCode(valueLabels) {
+  const selectedLabels = new Set([
+    "yes",
+    "selected",
+    "checked"
+  ]);
+
+  const matches = valueLabels.filter(([, label]) =>
+    selectedLabels.has(
+      String(label).trim().toLowerCase()
+    )
+  );
+
+  if (matches.length !== 1) {
+    return null;
+  }
+
+  return String(matches[0][0]);
+}
+
+
+function buildF4CombinedRows(firstComponent, secondComponent) {
+  const first = getF4CombinedComponentGroups(firstComponent);
+  const second = getF4CombinedComponentGroups(secondComponent);
+
+  if (!first.success || !second.success) {
+    return {
+      success: false,
+      rows: [],
+      warning: [first.warning, second.warning]
+        .filter(Boolean)
+        .join("; ")
+    };
+  }
+
+  const rows = [];
+
+  for (const a of first.groups) {
+    for (const b of second.groups) {
+      rows.push({
+        label: `${a.label} ${b.label}`,
+        expression:
+          `${firstComponent.logicCode} (${a.expression}) and ` +
+          `${secondComponent.logicCode} (${b.expression})`
+      });
+    }
+  }
+
+  return {
+    success: true,
+    rows,
+    warning: ""
+  };
+}
+
+function buildF4CombinedSyntaxRows(table) {
+  const rows = table.f4Data?.combinedRows || [];
+
+  if (!rows.length) {
+    return [" *** WARNING: No Combined Table rows found ***"];
+  }
+
+  const lines = rows.map(row =>
+    formatSyntaxRow(row.label, row.expression, {
+      indent: " ",
+      logicColumn: 28,
+      suffix: "",
+      addTrailingCaret: false
+    })
+  );
+
+  return lines;
+}
+
+function buildF4MCNetSyntaxRows(table) {
+  const rows = table.f4Data?.netRows || [];
+
+  if (!rows.length) {
+    return [" *** WARNING: No MC Net rows found ***"];
+  }
+
+  return rows.map(row => {
+    if (!row.success || !row.expression) {
+      return ` *** WARNING: Invalid MC Net group: ${row.label || ""} ***`;
+    }
+
+    return formatSyntaxRow(
+      row.label,
+      row.expression,
+      {
+        indent: " ",
+        logicColumn: 28,
+        suffix: "",
+        addTrailingCaret: true
+      }
+    );
+  });
+}
+
+function buildF4MultipleChoiceSyntaxRows(table) {
+  const rows = table.f4Data?.multipleChoiceRows || [];
+
+  if (!rows.length) {
+    return [
+      " *** WARNING: No Multiple Choice rows found ***"
+    ];
+  }
+
+  return rows.map(row => {
+    const label = String(row.label || "").trim();
+    const variableName = String(row.variableName || "").trim();
+    const selectedCode = row.selectedCode;
+
+    if (selectedCode === null || selectedCode === undefined) {
+      return ` *** WARNING: Selected code not found for ${variableName} ***`;
+    }
+
+    return formatSyntaxRow(
+      label,
+      `${variableName} (${selectedCode})`,
+      {
+        indent: " ",
+        logicColumn: 28,
+        suffix: "",
+        addTrailingCaret: false
+      }
+    );
+  });
+}
+
+function parseF4MCNetGroups(rawText) {
+  const text = String(rawText || "").trim();
+
+  if (!text) return [];
+
+  return text
+    .split("/")
+    .map(part => part.trim())
+    .filter(Boolean)
+    .map(part => {
+      const match = part.match(
+        /^(NOT\s+)?([\d+\-\s]+)\s+(.+)$/i
+      );
+
+      if (!match) {
+        return {
+          success: false,
+          raw: part,
+          warning: `Invalid MC Net group: ${part}`
+        };
+      }
+
+      return {
+        success: true,
+        isNot: Boolean(match[1]),
+        codes: match[2].replace(/\s+/g, ""),
+        label: match[3].trim()
+      };
+    });
+}
+
+
+function resolveF4MCNetGroup(codes, mcRows, isNot = false) {
+  const selectedIndexes = new Set();
+
+  const parts = String(codes || "").split("+");
+
+  for (const part of parts) {
+    const token = part.trim();
+
+    const range = token.match(/^(\d+)-(\d+)$/);
+    const single = token.match(/^\d+$/);
+
+    if (range) {
+      const start = Number(range[1]);
+      const end = Number(range[2]);
+
+      if (start > end) {
+        return {
+          success: false,
+          warning: `Invalid range: ${token}`
+        };
+      }
+
+      for (let i = start; i <= end; i++) {
+        selectedIndexes.add(i);
+      }
+
+    } else if (single) {
+      selectedIndexes.add(Number(token));
+
+    } else {
+      return {
+        success: false,
+        warning: `Invalid MC code: ${token}`
+      };
+    }
+  }
+
+  const expressions = [];
+
+  for (const index of selectedIndexes) {
+    const row = mcRows.find(item =>
+      String(item.variableName)
+        .toUpperCase()
+        .endsWith(`_${index}`)
+    );
+
+    if (!row || row.selectedCode == null) {
+      return {
+        success: false,
+        warning: `MC option ${index} not found`
+      };
+    }
+
+    expressions.push(
+      `${row.variableName} (${row.selectedCode})`
+    );
+  }
+
+  // Apply NOT only when explicitly declared in Net Group
+  const expression = expressions.join(" or ");
+
+  return {
+    success: true,
+    expression: isNot
+      ? `NOT {${expression}}`
+      : expression
+  };
+}
+
+
+function buildF4OriginalSyntaxRows(table) {
     const variable = getF4Variable(table);
     const logicCode = table.f4Data.logicCode || table.questionCode;
     const entries = getSortedF4ValueLabels(variable);
@@ -786,30 +1727,895 @@ function initF4GeneratorSortable() {
     return expanded;
   }
 
-  function buildF4GroupSyntaxRows(table) {
-    const logicCode = table.f4Data.logicCode || table.questionCode;
-    const groupRows = expandF4GroupItems(table.f4Data.rows || []);
-    const lines = [];
+function resolveF4NetRows(table) {
+  const logicCode =
+    table.f4Data.logicCode || table.questionCode;
 
-    groupRows.forEach((item, index) => {
-      const label = item.group.label || "CODE " + item.group.values.join(",");
-      const expr = formatF4ValueExpression(item.group.values);
-      const suffix = index === groupRows.length - 1 ? " ^RL" : "";
-      lines.push(formatSyntaxRow(label, logicCode + " (" + expr + ")", {
-        indent: " ", logicColumn: 20, suffix, addTrailingCaret: false
-      }));
-    });
+  const groupRows = expandF4GroupItems(
+    table.f4Data.rows || []
+  );
 
-    if (groupRows.length) {
-      const firstLabel = String(groupRows[0].group.label || "Favorable").trim();
-      const netLabel = /^net\s+/i.test(firstLabel) ? firstLabel : "Net " + firstLabel;
-      lines.push(formatSyntaxRow(netLabel, "CALC F1-F2,V1-V2", {
-        indent: " ", logicColumn: 20, suffix: "     ^SX", addTrailingCaret: false
-      }));
+  return groupRows.map(item => {
+    const label =
+      item.group.label ||
+      "CODE " + item.group.values.join(",");
+
+    const expr = formatF4ValueExpression(
+      item.group.values
+    );
+
+    return {
+      label,
+      logic: `${logicCode} (${expr})`,
+      values: item.group.values
+    };
+  });
+}
+
+function buildF4BannerSyntaxRows(table) {
+  const netRows = resolveF4NetRows(table);
+
+  return netRows.map(row => {
+    return `${row.logic}^HC,W80`;
+  });
+}
+
+function buildF4GroupSyntaxRows(table) {
+  const logicCode = table.f4Data.logicCode || table.questionCode;
+  const groupRows = expandF4GroupItems(table.f4Data.rows || []);
+  const lines = [];
+  const netRows = resolveF4NetRows(table);
+  
+
+  groupRows.forEach((item, index) => {
+    const label = item.group.label || "CODE " + item.group.values.join(",");
+    const expr = formatF4ValueExpression(item.group.values);
+    const suffix = index === groupRows.length - 1 ? " ^RL" : "";
+
+    lines.push(formatSyntaxRow(label, logicCode + " (" + expr + ")", {
+      indent: " ",
+      logicColumn: 20,
+      suffix,
+      addTrailingCaret: false
+    }));
+  });
+
+  if (groupRows.length) {
+    const firstLabel = String(groupRows[0].group.label || "Favorable").trim();
+    const netLabel = /^net\s+/i.test(firstLabel)
+      ? firstLabel
+      : "Net " + firstLabel;
+
+    lines.push(formatSyntaxRow(netLabel, "CALC F1-F2,V1-V2", {
+      indent: " ",
+      logicColumn: 20,
+      suffix: "     ^SX",
+      addTrailingCaret: false
+    }));
+  }
+
+  // Add Mean only when Function = Mean
+  const functions = table.f4Data.functions || [];
+  if (logicCode === "Q11") {
+  console.log("F4 Q11 FUNCTIONS:", functions);
+  console.log("F4 Q11 DATA:", table.f4Data);
+}
+
+  const hasMean = Array.from(functions).some(
+    fn => String(fn).trim().toLowerCase() === "mean"
+  );
+
+  if (hasMean && groupRows.length) {
+    const numericValues = groupRows.flatMap(item =>
+      (item.group.values || [])
+        .map(value => Number(value))
+        .filter(Number.isFinite)
+    );
+
+    if (numericValues.length) {
+      const minValue = Math.min(...numericValues);
+      const maxValue = Math.max(...numericValues);
+
+      const range = minValue === maxValue
+        ? String(minValue)
+        : `${minValue}-${maxValue}`;
+
+      lines.push(formatSyntaxRow(
+        "Mean",
+        `${logicCode}(${range})`,
+        {
+          indent: " ",
+          logicColumn: 20,
+          suffix: " ^SM,S2",
+          addTrailingCaret: false
+        }
+      ));
+    }
+  }
+
+  return lines;
+}
+
+function resolveF4BannerAgeGroups(logicCode, groupText) {
+  const variable = f4SpssMetadata?.variables?.get(
+    String(logicCode).trim().toUpperCase()
+  );
+
+  if (!variable) return [];
+
+  const entries = getSortedF4ValueLabels(variable);
+
+  // Chỉ xử lý các nhãn khoảng tuổi có cấu trúc rõ ràng.
+  function parseAgeRange(label) {
+    const text = String(label).trim();
+
+    const range = text.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+    if (range) {
+      return {
+        min: Number(range[1]),
+        max: Number(range[2])
+      };
     }
 
-    return lines;
+    const plus = text.match(/^(\d+)\s*\+$/);
+    if (plus) {
+      return {
+        min: Number(plus[1]),
+        max: Infinity
+      };
+    }
+
+    const over = text.match(/^(\d+)\s+or\s+over$/i);
+    if (over) {
+      return {
+        min: Number(over[1]),
+        max: Infinity
+      };
+    }
+
+    return null;
   }
+
+  const groups = String(groupText)
+    .split(";")
+    .map(x => x.trim())
+    .filter(Boolean);
+
+  if (!groups.length) return [];
+
+  const results = [];
+
+  for (const groupLabel of groups) {
+    const target = parseAgeRange(groupLabel);
+
+    if (!target) {
+      console.warn(
+        "F4 BANNER: Unsupported age group:",
+        groupLabel
+      );
+      return [];
+    }
+
+    const matched = entries.filter(([, valueLabel]) => {
+      const age = parseAgeRange(valueLabel);
+
+      return age &&
+        age.min >= target.min &&
+        age.max <= target.max;
+    });
+
+    if (!matched.length) {
+      console.warn(
+        "F4 BANNER: No matching age codes:",
+        groupLabel
+      );
+      return [];
+    }
+
+    // Không tự động tạo nhóm nếu chỉ khớp một phần
+    // với các khoảng tuổi trong SPSS.
+    const sortedRanges = matched
+      .map(([, valueLabel]) => parseAgeRange(valueLabel))
+      .sort((a, b) => a.min - b.min);
+
+    let nextMin = target.min;
+    let complete = true;
+
+    for (const range of sortedRanges) {
+      if (range.min !== nextMin) {
+        complete = false;
+        break;
+      }
+
+      nextMin = range.max === Infinity
+        ? Infinity
+        : range.max + 1;
+    }
+
+    if (
+      !complete ||
+      nextMin !== (
+        target.max === Infinity
+          ? Infinity
+          : target.max + 1
+      )
+    ) {
+      console.warn(
+        "F4 BANNER: Incomplete age coverage:",
+        groupLabel
+      );
+      return [];
+    }
+
+    const codes = matched.map(([value]) => String(value));
+
+    const numericCodes = codes.map(Number);
+    const consecutive = numericCodes.every(
+      (n, i) =>
+        Number.isInteger(n) &&
+        (i === 0 || n === numericCodes[i - 1] + 1)
+    );
+
+    const expression = consecutive && codes.length > 1
+      ? `${codes[0]}-${codes[codes.length - 1]}`
+      : codes.join(",");
+
+    results.push({
+      label: groupLabel,
+      logic: `${logicCode} (${expression})`,
+      values: codes
+    });
+  }
+
+  return results;
+}
+
+function collectF4BannerColumns() {
+  const columns = [];
+
+  const bannerGroups = groupF4Rows(f4BannerRows).filter(group =>
+    group.rows.some(row => row.banner === true)
+  );
+
+  bannerGroups.forEach(group => {
+    const logicCode = group.logicCode;
+
+    const bannerRows = group.rows.filter(row =>
+      row.banner === true
+    );
+
+    if (!bannerRows.length) return;
+
+// Combined Banner
+if (logicCode.includes(",")) {
+  const allGroups = groupF4Rows(f4BannerRows);
+
+  const componentResult = findF4CombinedComponents(
+    group,
+    allGroups
+  );
+
+  if (componentResult.warning) {
+    console.warn(
+      "F4 BANNER COMBINED COMPONENT ERROR:",
+      componentResult.warning
+    );
+    return;
+  }
+
+  const combined = buildF4CombinedRows(
+    componentResult.components[0],
+    componentResult.components[1]
+  );
+
+  if (!combined.success) {
+    console.warn(
+      "F4 BANNER COMBINED ERROR:",
+      combined.warning
+    );
+    return;
+  }
+
+  combined.rows.forEach(row => {
+    columns.push({
+      question: group.question.rawQuestion,
+      groupLabel:
+        bannerRows[0]?.raw?.label ||
+        group.question.questionLabel ||
+        "",
+      label: row.label,
+      logic: row.expression,
+      syntax: `${row.expression}^HC,W80`
+    });
+  });
+
+  return;
+}
+
+    // Multiple Choice Net Group
+const mcQuestion = String(
+  group.question?.rawQuestion || ""
+).trim();
+
+if (/^\d+_$/.test(mcQuestion)) {
+  const mcResult = buildF4MultipleChoiceRows(mcQuestion);
+
+  if (!mcResult.success) {
+    console.warn("F4 BANNER MC ERROR:", mcResult);
+    return;
+  }
+
+  const rawNetGroup = bannerRows
+    .map(row => String(row.raw?.group || "").trim())
+    .filter(Boolean)
+    .join(" / ");
+
+  const definitions = parseF4MCNetGroups(rawNetGroup);
+
+  definitions.forEach(def => {
+    if (!def.success) {
+      console.warn("F4 BANNER MC NET ERROR:", def.warning);
+      return;
+    }
+
+    const resolved = resolveF4MCNetGroup(
+  def.codes,
+  mcResult.rows,
+  def.isNot
+);
+
+    if (!resolved.success) {
+      console.warn("F4 BANNER MC RESOLVE ERROR:", resolved);
+      return;
+    }
+
+    columns.push({
+      question: mcQuestion,
+      groupLabel:
+        bannerRows[0]?.raw?.label ||
+        group.question.questionLabel ||
+        "",
+      label: def.label,
+      logic: resolved.expression,
+      syntax: `${resolved.expression}^HC,W80`
+    });
+  });
+
+  return;
+}
+
+    // Tạo table tạm từ dữ liệu Banner đã lưu
+    const groupTable = {
+      projectType: "F4",
+      questionCode: logicCode,
+      f4Data: {
+        variant: "group",
+        logicCode: logicCode,
+        rows: bannerRows,
+        sourceRows: bannerRows.map(row => row.raw),
+        functions: [...(group.functions || [])]
+      }
+    };
+
+    // Dùng chung Logic Code resolver với Stub
+    let netRows = resolveF4NetRows(groupTable);
+
+// 1. Xác định Net Group có được khai báo trong Excel không
+const rawGroupText = bannerRows
+  .map(row => String(row.raw?.group ?? "").trim())
+  .filter(Boolean)
+  .join("; ");
+
+const hasNetGroup = rawGroupText.length > 0;
+
+// 2. Xử lý nhóm tuổi COMB_AGE
+if (
+  !netRows.length &&
+  String(logicCode).trim().toUpperCase() === "COMB_AGE" &&
+  hasNetGroup
+) {
+  netRows = resolveF4BannerAgeGroups(
+    logicCode,
+    rawGroupText
+  );
+}
+
+// 3. Nếu Excel không có Net Group,
+// tự tạo các cột từ SPSS Value Labels
+if (!netRows.length && !hasNetGroup) {
+  const variable = f4SpssMetadata?.variables?.get(
+    String(logicCode).trim().toUpperCase()
+  );
+
+  const valueLabels = getSortedF4ValueLabels(variable);
+
+  if (valueLabels.length) {
+    netRows = valueLabels.map(([value, label]) => ({
+      label: String(label),
+      logic: `${logicCode} (${value})`
+    }));
+  } else {
+    console.warn(
+      "F4 BANNER: No SPSS Value Labels found:",
+      logicCode
+    );
+  }
+}
+
+console.log("F4 BANNER RESOLVED:", {
+  logicCode,
+  hasNetGroup,
+  netRowsLength: netRows.length
+});
+
+if (!netRows.length) {
+  console.warn(
+    "F4 BANNER NO VALID ROWS:",
+    logicCode
+  );
+  return;
+}
+
+    const firstRow = bannerRows[0];
+
+    netRows.forEach(row => {
+      columns.push({
+        question: group.question.rawQuestion,
+        groupLabel:
+          firstRow.raw?.label ||
+          group.question.questionLabel ||
+          "",
+        label: row.label,
+        logic: row.logic,
+        syntax: `${row.logic}^HC,W80`
+      });
+    });
+  });
+
+  return columns;
+}
+
+function buildF4BannerSyntax() {
+  const columns = collectF4BannerColumns();
+
+  if (!columns.length) return "";
+
+  return [
+    " TN^W80",
+    " TN^W80",
+    ...columns.map(col => " " + col.syntax)
+  ].join("\n");
+}
+
+function formatF4BannerGroupTitle(question, groupLabel) {
+  const rawQuestion = String(question ?? "").trim();
+  const label = String(groupLabel ?? "").trim();
+
+  // Remove trailing underscore from MC question IDs
+  const normalizedQuestion = rawQuestion.replace(/_+$/, "");
+
+  if (!normalizedQuestion) {
+    return label;
+  }
+
+  if (!label) {
+    return normalizedQuestion;
+  }
+
+  return `${normalizedQuestion}.${label}`;
+}
+
+function buildF4BannerHeaderData() {
+  const columns = collectF4BannerColumns();
+  const groups = [];
+
+  columns.forEach(col => {
+    const question = String(col.question ?? "")
+      .trim()
+      .replace(/_+$/, "");
+
+    const groupLabel = String(col.groupLabel ?? "").trim();
+
+    const groupTitle = question
+      ? groupLabel
+        ? `${question}.${groupLabel}`
+        : question
+      : groupLabel;
+
+    let group = groups[groups.length - 1];
+
+    if (!group || group.title !== groupTitle) {
+      group = {
+        title: groupTitle,
+        labels: []
+      };
+
+      groups.push(group);
+    }
+
+    group.labels.push(col.label);
+  });
+
+  return groups;
+}
+
+function buildF4BannerHeaderRows() {
+  const groups = buildF4BannerHeaderData();
+
+  const titleRow = [];
+  const labelRow = [];
+
+  groups.forEach(group => {
+    group.labels.forEach((label, index) => {
+      titleRow.push(index === 0 ? group.title : "");
+      labelRow.push(label);
+    });
+  });
+
+  return {
+    titleRow,
+    labelRow
+  };
+}
+
+function inspectF4BannerHeaderPositions(lines) {
+  const targets = [
+    "37.Years in Western",
+    "<5",
+    "6-20",
+    "20+",
+    "years"
+  ];
+
+  return lines.flatMap((line, rowIndex) => {
+    return targets.flatMap(text => {
+      const positions = [];
+      let start = 0;
+      let position;
+
+      while ((position = line.indexOf(text, start)) !== -1) {
+        positions.push(position);
+        start = position + text.length;
+      }
+
+      return positions.map(columnIndex => ({
+        row: rowIndex + 1,
+        column: columnIndex + 1,
+        text
+      }));
+    });
+  });
+}
+
+function f4CreateCharLine(width) {
+  return Array(width).fill(" ");
+}
+
+function f4WriteAt(line, text, start) {
+  const value = String(text ?? "");
+
+  for (let i = 0; i < value.length; i++) {
+    const position = start + i;
+
+    if (position >= 0 && position < line.length) {
+      line[position] = value[i];
+    }
+  }
+}
+
+function f4WrapHeaderText(value, maxWidth) {
+  const text = String(value ?? "").trim();
+  if (!text) return [""];
+
+  const words = text.split(/\s+/);
+  const lines = [];
+  let current = "";
+
+  for (const word of words) {
+    if (word.length > maxWidth) {
+      if (current) {
+        lines.push(current);
+        current = "";
+      }
+
+      for (let i = 0; i < word.length; i += maxWidth) {
+        lines.push(word.slice(i, i + maxWidth));
+      }
+
+      continue;
+    }
+
+    const candidate = current
+      ? `${current} ${word}`
+      : word;
+
+    if (candidate.length <= maxWidth) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = word;
+    }
+  }
+
+  if (current) lines.push(current);
+
+  return lines.length ? lines : [""];
+}
+
+function f4CenterHeaderText(line, text, start, width) {
+  const value = String(text ?? "");
+  const position =
+    start + Math.max(0, Math.floor((width - value.length) / 2));
+
+  f4WriteAt(line, value, position);
+}
+
+function buildF4BannerHeaderPreview() {
+  const groups = buildF4BannerHeaderData();
+  const columns = collectF4BannerColumns();
+
+  const gap = 1;
+  const minColumnWidth = 5;
+  const maxColumnWidth = 10;
+
+  const widths = [
+  4,
+  4,
+  ...columns.map(col => {
+    const label = String(col.label ?? "").trim();
+
+    return Math.max(
+      minColumnWidth,
+      Math.min(maxColumnWidth, label.length)
+    );
+  })
+];
+  const positions = [];
+  let cursor = 2;
+
+  widths.forEach(width => {
+    positions.push(cursor);
+    cursor += width + gap;
+  });
+
+  const lineLength = cursor;
+
+  // Column separator
+  const separatorLine = f4CreateCharLine(lineLength);
+
+  widths.forEach((width, index) => {
+    f4WriteAt(
+      separatorLine,
+      ".".repeat(width),
+      positions[index]
+    );
+  });
+
+  // Column labels
+  const wrappedLabels = [
+    ["N"],
+    ["%"],
+    ...columns.map((col, index) =>
+      f4WrapHeaderText(
+        col.label,
+        widths[index + 2]
+      )
+    )
+  ];
+
+  const labelRowCount = Math.max(
+    1,
+    ...wrappedLabels.map(lines => lines.length)
+  );
+
+  const labelLines = Array.from(
+    { length: labelRowCount },
+    () => f4CreateCharLine(lineLength)
+  );
+
+  wrappedLabels.forEach((parts, index) => {
+    const startRow = labelRowCount - parts.length;
+
+    parts.forEach((part, partIndex) => {
+      f4CenterHeaderText(
+        labelLines[startRow + partIndex],
+        part,
+        positions[index],
+        widths[index]
+      );
+    });
+  });
+
+  // Group separator and titles
+  const groupSeparatorLine = f4CreateCharLine(lineLength);
+
+  // N and % share one group
+  const totalStart = positions[0];
+  const totalEnd = positions[1] + widths[1];
+
+  f4WriteAt(
+    groupSeparatorLine,
+    ".".repeat(totalEnd - totalStart),
+    totalStart
+  );
+
+  const groupLayouts = [];
+  let columnOffset = 2;
+
+  groups.forEach(group => {
+    const count = group.labels.length;
+    if (!count) return;
+
+    const start = positions[columnOffset];
+
+    const lastIndex = columnOffset + count - 1;
+
+    const end =
+      positions[lastIndex] + widths[lastIndex];
+
+    const groupWidth = end - start;
+
+    f4WriteAt(
+      groupSeparatorLine,
+      ".".repeat(groupWidth),
+      start
+    );
+
+    groupLayouts.push({
+      title: group.title,
+      start,
+      width: groupWidth
+    });
+
+    columnOffset += count;
+  });
+
+  const wrappedTitles = groupLayouts.map(group =>
+    f4WrapHeaderText(group.title, group.width)
+  );
+
+  const titleRowCount = Math.max(
+    1,
+    ...wrappedTitles.map(lines => lines.length)
+  );
+
+  const titleLines = Array.from(
+    { length: titleRowCount },
+    () => f4CreateCharLine(lineLength)
+  );
+
+  groupLayouts.forEach((group, index) => {
+    const parts = wrappedTitles[index];
+    const startRow = titleRowCount - parts.length;
+
+    parts.forEach((part, partIndex) => {
+      f4CenterHeaderText(
+        titleLines[startRow + partIndex],
+        part,
+        group.start,
+        group.width
+      );
+    });
+  });
+
+  return {
+    groups,
+    widths,
+    positions,
+    gap,
+    title: titleLines.map(line => line.join("")).join("\n"),
+    separator: separatorLine.join(""),
+    groupSeparator: groupSeparatorLine.join(""),
+    labels: labelLines.map(line => line.join("")).join("\n")
+  };
+}
+
+function buildF4BannerGroupSeparator() {
+  const header = buildF4BannerHeaderPreview();
+  const groups = header.groups;
+
+  const line = f4CreateCharLine(header.separator.length);
+
+  // N and %
+  f4WriteAt(line, "....", header.positions[0]);
+  f4WriteAt(line, "....", header.positions[1]);
+
+  let columnOffset = 2;
+
+  groups.forEach(group => {
+    const count = group.labels.length;
+
+    const start = header.positions[columnOffset];
+
+    const endIndex = columnOffset + count - 1;
+
+    const end =
+      header.positions[endIndex] +
+      header.widths[endIndex];
+
+    const width = end - start;
+
+    f4WriteAt(line, ".".repeat(width), start);
+
+    columnOffset += count;
+  });
+
+  return line.join("");
+}
+
+function buildF4CompleteBanner() {
+  const columns = collectF4BannerColumns();
+
+  if (!columns.length) return "";
+
+  const syntax = buildF4BannerSyntax();
+  const header = buildF4BannerHeaderPreview();
+
+  return [
+    syntax,
+    header.groupSeparator,
+    header.title,
+    header.separator,
+    header.labels
+  ].join("\n");
+}
+
+function buildF4BannerPT() {
+  const bannerColumns = collectF4BannerColumns();
+  const totalLines = bannerColumns.length + 2;
+
+  return ` PT:${totalLines},1`;
+}
+
+function validateF4Banner() {
+  const columns = collectF4BannerColumns();
+  const header = buildF4BannerHeaderPreview();
+  const groups = buildF4BannerHeaderData();
+
+  const totalGroupColumns = groups.reduce(
+    (sum, group) => sum + group.labels.length,
+    0
+  );
+
+  const checks = {
+    logicCount: columns.length,
+    headerLabelCount: header.widths.length - 2,
+    groupColumnCount: totalGroupColumns,
+    allHaveLogic: columns.every(col =>
+      String(col.logic || "").trim() !== ""
+    ),
+    allHaveLabels: columns.every(col =>
+      String(col.label || "").trim() !== ""
+    ),
+    groupTitlesFit: groups.every(group => {
+      const index = groups.indexOf(group);
+
+      const previousCount = groups
+        .slice(0, index)
+        .reduce((sum, item) => sum + item.labels.length, 0);
+
+      const groupWidths = header.widths.slice(
+        previousCount + 2,
+        previousCount + 2 + group.labels.length
+      );
+
+      const availableWidth =
+        groupWidths.reduce((sum, width) => sum + width, 0) +
+        2 * Math.max(0, groupWidths.length - 1);
+
+      return group.title.length <= availableWidth;
+    })
+  };
+
+  checks.valid =
+    checks.logicCount === checks.headerLabelCount &&
+    checks.logicCount === checks.groupColumnCount &&
+    checks.allHaveLogic &&
+    checks.allHaveLabels &&
+    checks.groupTitlesFit;
+
+  return checks;
+}
 
 function collectF4Tables() {
   const result = [];
@@ -858,10 +2664,149 @@ function collectF4Tables() {
       rawQuestion: group.question.rawQuestion,
       logicCode: group.logicCode,
       rows: group.rows,
-      sourceRows: group.rows.map(x => x.raw)
+      sourceRows: group.rows.map(x => x.raw),
+      functions: [...(group.functions || [])]
     };
 
+const mcQuestion = String(
+  group.question?.rawQuestion || ""
+).trim();
 
+console.log(
+  "F4 MC NET PARSED:",
+  parseF4MCNetGroups(
+    group.rows[0]?.raw?.group
+  )
+);
+
+
+if (/^\d+_$/.test(mcQuestion)) {
+  const mcResult = buildF4MultipleChoiceRows(mcQuestion);
+
+  if (!mcResult.success) {
+    console.warn("F4 MC WARNING:", mcResult.warning);
+    return;
+  }
+
+  const invalidRows = mcResult.rows.filter(
+    row => row.selectedCode == null
+  );
+
+  if (invalidRows.length) {
+    console.warn("F4 MC SELECTED CODE NOT FOUND:", invalidRows);
+    return;
+  }
+
+  // 1. Original Table
+  result.push({
+    ...common,
+    f4Data: {
+      ...f4Base,
+      variant: "multiple_choice",
+      multipleChoiceRows: mcResult.rows
+    }
+  });
+
+  // 2. Net Group Table
+  const rawNetGroup = group.rows
+    .map(row => String(row.raw?.group || "").trim())
+    .filter(Boolean)
+    .join(" / ");
+
+  if (rawNetGroup) {
+    const definitions = parseF4MCNetGroups(rawNetGroup);
+
+    const netRows = definitions.map(definition => {
+      if (!definition.success) {
+        return {
+          success: false,
+          warning: definition.warning
+        };
+      }
+
+      return {
+      label: definition.label,
+      ...resolveF4MCNetGroup(
+        definition.codes,
+        mcResult.rows,
+        definition.isNot
+      )
+};
+    });
+
+    const invalidNetRows = netRows.filter(
+      row => !row.success
+    );
+
+    if (invalidNetRows.length) {
+      console.warn(
+        "F4 MC NET WARNING:",
+        invalidNetRows
+      );
+    } else {
+      result.push({
+        ...common,
+        f4Data: {
+          ...f4Base,
+          variant: "multiple_choice_group",
+          multipleChoiceRows: mcResult.rows,
+          netRows
+        }
+      });
+    }
+  }
+
+  console.log("F4 MC TABLES ADDED:", {
+    question: mcQuestion,
+    originalRows: mcResult.rows.length,
+    netGroupRows: rawNetGroup
+      ? parseF4MCNetGroups(rawNetGroup).length
+      : 0
+  });
+
+  return;
+}
+
+    
+if (group.logicCode.includes(",")) {
+  const allGroups = groupF4Rows();
+  const componentResult = findF4CombinedComponents(
+    group,
+    allGroups
+  );
+
+  if (componentResult.warning) {
+    console.warn("F4 COMBINED WARNING:", componentResult.warning);
+    return;
+  }
+
+  const combined = buildF4CombinedRows(
+    componentResult.components[0],
+    componentResult.components[1]
+  );
+
+  if (!combined.success) {
+    console.warn("F4 COMBINED WARNING:", combined.warning);
+    return;
+  }
+
+  result.push({
+    ...common,
+    f4Data: {
+      ...f4Base,
+      variant: "combined",
+      combinedRows: combined.rows
+    }
+  });
+
+  console.log("F4 COMBINED TABLE ADDED:", {
+    label: common.questionText,
+    rowCount: combined.rows.length
+  });
+  
+
+  return;
+}
     // =====================================================
     // TABLE 1 — ORIGINAL SPSS TABLE
     // Luôn luôn tạo.
@@ -925,7 +2870,12 @@ function collectF4Tables() {
   }
 
   function initF4Events() {
-    projectTypeSelect?.addEventListener("change",toggleProjectModeUI);
+    projectTypeSelect?.addEventListener("change", () => {
+      toggleProjectModeUI();
+      outputEdited = false;
+      generateOutput();
+      saveSession();
+    });
     f4ExcelInput?.addEventListener("change",handleF4ExcelUpload); f4SpssInput?.addEventListener("change",handleF4SpssUpload);
     f4GeneratorBtn?.addEventListener("click",openF4Generator); closeF4GeneratorBtn?.addEventListener("click",closeF4Generator); f4CancelGeneratorBtn?.addEventListener("click",closeF4Generator);
     f4AddRowBtn?.addEventListener("click",()=>{ syncF4DraftFromModal(); f4ModalDraftRows.push({question:"",label:"",logicCode:"",group:""}); renderF4GeneratorRows(); });
@@ -2181,15 +4131,19 @@ function collectF4Tables() {
     );
   }
 
-  function buildQuestionCodeLine(questionCode, index) {
-    const cleanCode = normalizeQuestionCode(questionCode);
+function buildQuestionCodeLine(questionCode, index) {
+  const cleanCode = normalizeQuestionCode(questionCode);
 
-    if (cleanCode.startsWith("T")) {
-      return cleanCode + "^" + index;
-    }
+  const safeCode = cleanCode
+    .replace(/,\s*/g, "_")
+    .replace(/\s+/g, "_");
 
-    return "T" + cleanCode + "^" + index;
+  if (safeCode.startsWith("T")) {
+    return safeCode + "^" + index;
   }
+
+  return "T" + safeCode + "^" + index;
+}
 
   function buildTableOptions(
     questionType,
@@ -5690,6 +7644,7 @@ function addTable() {
     editingIndex !== null ? tables[editingIndex] : null;
 
   const newTables = collectTablesFromInput();
+  
 
   if (!newTables || newTables.length === 0) {
     return;
@@ -5751,6 +7706,11 @@ function addTable() {
 
   renderInputList();
   generateOutput();
+
+  console.log("=== AFTER GENERATE ===");
+console.log("TOTAL TABLES:", tables.length);
+console.log("OUTPUT LENGTH:", output.value.length);
+console.log("OUTPUT PREVIEW:", output.value.slice(0, 1500));
 
   if (preserveManualOutput) {
     // Extract only the blocks created by Add Table.
@@ -6482,6 +8442,23 @@ function addTable() {
     initSortable();
   }
 
+  const F4_DEFAULT_SYNTAX = [
+  "T1^1",
+  " OB,OI2,OT,S2,P0,V2,OR",
+  " Number of cases",
+  " ^TN^0",
+  " ^    ^",
+  "T1^2",
+  " OH,OB,OI2,OT,S2,P0,V2",
+  " Row percent",
+  " ^TN^0",
+  " ^    ^",
+  "T1^3",
+  " OI2,OT,S2,P0,V2",
+  "  ",
+  " ^TN^0"
+].join("\n");
+
   /*
     GENERATE OUTPUT — pure function per architecture spec:
     reads `tables`, builds syntax, writes output.value.
@@ -6505,17 +8482,43 @@ function addTable() {
       if (table.projectType === "F4" && table.f4Data) {
         const questionNumber = getF4DisplayNumber(table);
         const title = String(table.questionText || "").trim();
+
+        const rawQuestion = String(
+          table.f4Data?.rawQuestion ?? ""
+        ).trim();
+
+        const questionText = rawQuestion
+          ? `${questionNumber}. ${title}`
+          : title;
         const block = [
           buildQuestionCodeLine(table.questionCode, tableIndex),
           " OR,OV,OI,FU,OT,S0,P0,V0",
-          " " + questionNumber + ". " + title,
+          " " + questionText,
           " Number^TN^1"
         ];
 
-        const f4Lines = table.f4Data.variant === "group"
-          ? buildF4GroupSyntaxRows(table)
-          : buildF4OriginalSyntaxRows(table);
+        
+        let f4Lines;
+
+        if (table.f4Data.variant === "multiple_choice_group") {
+          f4Lines = buildF4MCNetSyntaxRows(table);
+        } else if (table.f4Data.variant === "multiple_choice") {
+          f4Lines = buildF4MultipleChoiceSyntaxRows(table);
+        } else if (table.f4Data.variant === "combined") {
+          f4Lines = buildF4CombinedSyntaxRows(table);
+        } else if (table.f4Data.variant === "group") {
+          f4Lines = buildF4GroupSyntaxRows(table);
+        } else {
+          f4Lines = buildF4OriginalSyntaxRows(table);
+        }
+
+        // Only apply special functions to F4 Group Table
+        if (table.f4Data.variant === "group") {
+          console.log("F4 GROUP TABLE DATA:", table.f4Data);
+        }
+
         f4Lines.forEach(line => block.push(line));
+
         block.push(" ^ ^");
         blocks.push(block.join("\n"));
         return;
@@ -6781,8 +8784,36 @@ function addTable() {
       blocks.push(block.join("\n"));
     });
 
-    output.value = blocks.join("\n");
-    renderHighlightBackdrop();
+    const generated = blocks.join("\n\n");
+
+if (projectTypeSelect?.value === "F4") {
+  const banner = buildF4CompleteBanner();
+
+const bannerColumnCount = collectF4BannerColumns().length + 2;
+
+output.value = [
+  F4_DEFAULT_SYNTAX,
+  generated,
+  banner
+    ? [
+        "[BANNERS]",
+        "*Crosstabs",
+
+        buildF4BannerSettings(bannerColumnCount),
+
+        banner,
+        "[SIDEBYSIDE]",
+        "[TITLE]",
+        " ^TL"
+      ].join("\n")
+    : ""
+].filter(Boolean).join("\n");
+
+} else {
+  output.value = generated;
+}
+
+renderHighlightBackdrop();
   }
 
   function safeSetValue(element, value) {
@@ -7776,7 +9807,18 @@ function addTable() {
       return;
     }
 
-    const parsedTables = parseOutputIntoTables(text);
+    const syntaxToParse = text.startsWith(F4_DEFAULT_SYNTAX)
+      ? text.slice(F4_DEFAULT_SYNTAX.length).trimStart()
+      : text;
+
+    if (!syntaxToParse.trim()) {
+      tables = [];
+      renderInputList();
+      saveSession();
+      return;
+    }
+
+    const parsedTables = parseOutputIntoTables(syntaxToParse);
 
     /*
       If nothing recognizable was found but the box isn't empty, this
@@ -10938,6 +12980,10 @@ function addTable() {
     renderF4FileStatus();
     renderF4Validation();
     toggleProjectModeUI();
+
+    if (!outputEdited && projectTypeSelect?.value === "F4") {
+      generateOutput();
+    }
   }
 
   document.addEventListener("DOMContentLoaded", init);
